@@ -4,12 +4,15 @@ Verification code for FMSC-WA contrast enhancement and train/test independence a
 ## Scope
 This repository contains the verification/audit code and a small annotated test subset (14 images); it does not include model weights or the full training pipeline.
 
+## Dependencies
+Python 3.9+ with numpy, opencv-python, scikit-image, tqdm, matplotlib, and ultralytics (e.g. pip install numpy opencv-python scikit-image tqdm matplotlib ultralytics).
+
 ## Usage
 1) FMSC-WA enhancement (paper setting: clip = 3.0) -> output/fmsc
 python fmsc_wa.py
 
 2) Enhancement metrics: contrast/gradient gain, SSIM, QDES (Table 3 protocol)
-python evaluate_metrics.py --original data/subset/images --enhanced output/fmsc
+python fmsc_wa_evaluate_metrics.py --original data/subset/images --enhanced output/fmsc
 
 3) ORB-RANSAC FOV-overlap audit (within-subset demonstration; self-pairs excluded; original, unenhanced images) – expected: strong = 0, safe tiers only
 python fov_overlap_audit.py
@@ -19,7 +22,7 @@ python bootstrap_ci_yolo.py --stats data/subset/bootstrap_stats_subset.npy
 
 (subset values differ from Table 10 by construction: 14 vs 42 test FOVs)
 
-5) SSIM/Mask-IoU leakage audit (test split vs. training partition; edit the dataset paths in main) – requires the full dataset
+5) SSIM/Mask-IoU leakage audit (test split vs. training partition; edit the dataset paths in  `__main__`) – requires the full dataset
 python leakage_audit_ssim_maskiou.py
 
 
