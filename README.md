@@ -18,7 +18,8 @@ Bootstrap CI of FMSC-WA contrast gain
 python bootstrap_ci.py --images data/subset/images --n 1000
 
 Scope
-The subset supports end-to-end execution of all four scripts (pairwise
-comparisons within the subset); the full train-vs-test audit of the paper
-requires the complete dataset, available under a data-sharing agreement.
-Expected outputs for each script are listed in docs/expected_outputs.md.
+The subset supports end-to-end execution of all four scripts (pairwise comparisons within the subset); the full train-vs-test audit of the paper requires the complete dataset, available under a data-sharing agreement. Expected outputs for each script are listed in docs/expected_outputs.md.
+
+
+Image format
+The sensor’s active spatial resolution is 1224×1024 px (pixel scale 0.2743 µm/px). Files exported from the profilometer software include a 1-pixel black frame drawn by the viewer (a display artifact containing no measurement data), so the exported file dimensions are 1226×1026. All annotations were created on these exported files, and all experiments in the paper use this image–label format consistently.
