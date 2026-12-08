@@ -32,7 +32,7 @@ TH = dict(
     inlier_hard=15,           # >= 15 inliers -> strong-tier count condition
     inlier_soft=8,            # 8-14 inliers -> suspect tier (4-7 -> weak)
     inlier_rate=0.55,         # criterion (i): inliers/good floor
-    spread_min=18.0,          # criterion (ii): spatial spread of inliers (px)
+    spread_min=18.0,          # criterion (ii): inliers spatially distributed rather than clustered (mean per-axis std of inlier coords, px)
     det_lo=1e-3, det_hi=1e3,  # non-degeneracy precondition on |det(H)|
     trans_max=0.10,           # criterion (iii): deviation from pure-translation form
     persp_max=0.01,           # criterion (iii): perspective-component cap
@@ -220,9 +220,9 @@ def write_markdown(records, cnt, hits, outdir):
 
 def main():
     ap = argparse.ArgumentParser(description="FOV partial-overlap audit (ORB + RANSAC)")
-    ap.add_argument("--train", default="data/train",
+    ap.add_argument("--train", default="data/subset/images",
                     help="candidate (train-side) image folder")
-    ap.add_argument("--test", default="data/test",
+    ap.add_argument("--test", default="data/subset/images",
                     help="target (test-side) image folder")
     ap.add_argument("--topk", type=int, default=10)
     ap.add_argument("--thumb", type=int, default=256)
