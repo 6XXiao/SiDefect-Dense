@@ -18,7 +18,7 @@ python evaluate_metrics.py --original data/subset/images --enhanced output/fmsc
 python leakage_audit_ssim_maskiou.py
 
 4) ORB-RANSAC FOV-overlap audit (within-subset demonstration; self-pairs excluded)
-python fov_overlap_audit.py
+python fov_overlap_audit.py    # expected: strong = 0, safe tiers only
 
 5) Image-level bootstrap CI (subset demo via precomputed per-image stats;
 no weights / GPU needed)
