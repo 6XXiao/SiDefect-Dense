@@ -1,11 +1,11 @@
 # SiDefect-Dense — Verification Code
-Verification code for FMSC-WA contrast enhancement and train/test independence audits (SSIM/Mask-IoU annotation leakage; ORB-RANSAC FOV overlap; image-level bootstrap CI) on the SiDefect-Dense dataset.
+Verification code for FMSC-WA contrast enhancement, train/test independence audits (SSIM/Mask-IoU annotation leakage; ORB-RANSAC FOV overlap), and image-level bootstrap confidence intervals on the SiDefect-Dense dataset.
 
 ## Scope
 This repository contains the verification/audit code and a small annotated test subset (14 images); it does not include model weights or the full training pipeline.
 
 ## Dependencies
-Python 3.9+ with numpy, opencv-python, scikit-image, tqdm, matplotlib, and ultralytics (e.g. pip install numpy opencv-python scikit-image tqdm matplotlib ultralytics).
+Python 3.9+ with numpy, opencv-python, scikit-image, tqdm, and matplotlib.
 
 ## Usage
 1) FMSC-WA enhancement (paper setting: clip = 3.0) -> output/fmsc
@@ -22,11 +22,12 @@ python bootstrap_ci_yolo.py --stats data/subset/bootstrap_stats_subset.npy
 
 (subset values differ from Table 10 by construction: 14 vs 42 test FOVs)
 
-5) SSIM/Mask-IoU leakage audit (test split vs. training partition; edit the dataset paths in  `__main__`) – requires the full dataset
+5) SSIM/Mask-IoU leakage audit (test split vs. training partition; edit the dataset paths in  `__main__`)
 python leakage_audit_ssim_maskiou.py
 
 
-The FMSC-WA enhancement, the enhancement metrics, the FOV-overlap audit, and the bootstrap estimation run on the 14-image subset (pairwise comparisons within the subset). The leakage audit compares the test split against the training partition and therefore requires the complete dataset, available under a data-sharing agreement; reproducing the Table 10 confidence intervals additionally requires the trained model.
+Reproduction notes
+Commands 1–4 run entirely on the 14-image subset. For the leakage audit (command 5), the subset images serve as the test side: a demonstration needs only the training partition, while the paper’s leakage statistics (test + validation splits vs. training) need the complete dataset. All subset runs verify the workflows only; the paper’s values were computed on the complete dataset (Table 10 additionally requires the trained model), so subset outputs are not expected to match them.
 
 ## Image format
 The sensor's active spatial resolution is 1224×1024 px (pixel scale 0.2743 µm/px). Files exported from the profilometer software include a 1-pixel black frame drawn by the viewer (a display artifact containing no measurement data), so the exported file dimensions are 1226×1026. All annotations were created on these exported files, and all experiments in the paper use this image–label format consistently.
