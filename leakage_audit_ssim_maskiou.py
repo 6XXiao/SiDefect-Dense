@@ -1,12 +1,15 @@
 """
-Annotation Leakage Detection for Instance Segmentation
-(Adapted for YOLO Polygon TXT format)
+Annotation Leakage Detection for Instance Segmentation (YOLO Polygon TXT)
 
-Core Logic:
-  A target instance is "leaked" if:
-    (1) Its image has SSIM >= 0.8 with some training image, AND
-    (2) One of its polygon masks has Mask-IoU >= 0.75 with
-        a polygon mask from that training image.
+Implements Eq. (6):
+    R_leak = (1/|Omega|) SUM_i I( S_i >= tau_s AND M_i >= tau_i )
+    S_i = max_{A_j in Omega_train} SSIM(A_i, A_j)
+    M_i = max mask-IoU between instance i and instances of A_best
+    tau_s = 0.8, tau_i = 0.75; masks rasterized at 256x256.
+
+An instance is "leaked" iff its image passes the SSIM gate against its
+most SSIM-similar training image AND one mask IoU >= tau_i.
+Primary rate = leaked / ALL instances (Eq. 6).
 """
 
 import os
@@ -23,6 +26,11 @@ import matplotlib as mpl
 mpl.rcParams['font.family'] = 'sans-serif'
 mpl.rcParams['font.sans-serif'] = ['Arial', 'DejaVu Sans', 'Times New Roman']
 mpl.rcParams['axes.unicode_minus'] = False
+
+# ---- Thresholds (single source of truth, aligned with the manuscript) ----
+TAU_S = 0.8    # image-level SSIM threshold  (Eq. 6, aligned with Eq. 4)
+TAU_I = 0.75   # instance-level Mask-IoU threshold (COCO AP@0.75 standard)
+MASK_SIZE = 256
 
 
 # ============================================================
@@ -57,59 +65,56 @@ def read_yolo_polygons(label_path):
     with open(label_path, 'r', encoding='utf-8') as f:
         for line in f:
             parts = line.strip().split()
-            if len(parts) < 3:  # Must have at least class_id + 1 pair (3 values)
+            if len(parts) < 3:  # class_id + at least 1 (x,y) pair
                 continue
-
-            # Extract coordinates (skip class_id)
             coords = [float(p) for p in parts[1:]]
-
-            # Convert to array of shape (N, 2)
             points = np.array(coords, dtype=np.float32).reshape(-1, 2)
-            polygons.append({
-                'class_id': int(parts[0]),
-                'points': points
-            })
+            polygons.append({'class_id': int(parts[0]), 'points': points})
     return polygons
 
 
-def polygon_to_mask(polygon_norm, mask_h=256, mask_w=256):
+def polygon_to_mask(polygon_norm, mask_h=MASK_SIZE, mask_w=MASK_SIZE):
     """Convert normalized polygon points to a binary mask at given resolution"""
     points = polygon_norm['points'].copy()
-    # Scale from [0, 1] to mask resolution
     points[:, 0] *= mask_w
     points[:, 1] *= mask_h
     points = points.astype(np.int32)
-
     mask = np.zeros((mask_h, mask_w), dtype=np.uint8)
     cv2.fillPoly(mask, [points], 1)
     return mask
 
 
 def calculate_mask_iou(mask1, mask2):
-    """Calculate IoU between two binary masks (instance segmentation)"""
+    """Calculate IoU between two binary masks"""
     intersection = np.logical_and(mask1, mask2).sum()
     union = np.logical_or(mask1, mask2).sum()
     return intersection / union if union != 0 else 0
 
 
 # ============================================================
-# 2. Core Leakage Calculation
+# 2. Core Leakage Calculation  (Eq. 6)
 # ============================================================
 def _calculate_leakage_for_set(train_img_dir, train_label_dir,
                                 target_img_dir, target_label_dir,
                                 train_imgs_cache,
-                                ssim_threshold=0.8,
-                                iou_threshold=0.75,
-                                mask_size=256):
+                                ssim_threshold=TAU_S,
+                                iou_threshold=TAU_I,
+                                mask_size=MASK_SIZE):
     """
-    Calculate annotation leakage rate for a target set (test or val)
-    against the training set.
+    Internal helper (leading underscore => not part of the public API).
+    Use calculate_annotation_leakage() instead.
+
+    Implements Eq. (6):
+        R_leak = (1/|Omega|) SUM_i I( S_i >= tau_s AND M_i >= tau_i )
+        S_i = max_{A_j in Omega_train} SSIM(A_i, A_j)
+        M_i = max_{o in Omega_ann(i)} max_{o' in Omega_ann(best)} MaskIoU
     """
     target_img_paths = get_image_paths(target_img_dir)
-    total_instances = 0
-    leaked_instances = 0
-    high_ssim_pairs = 0
-    max_ssim_values = []  # [FIX] Track max SSIM for each target image
+    total_instances = 0        # |Omega|
+    leaked_instances = 0      # SUM_i I(...)
+    high_ssim_pairs = 0       # #target images with S_i >= tau_s
+    high_ssim_instances = 0   # instances contained in those images
+    max_ssim_values = []      # per-image S_i
 
     for p_target in tqdm(target_img_paths,
                          desc=f"Processing {os.path.basename(target_img_dir)}"):
@@ -118,8 +123,10 @@ def _calculate_leakage_for_set(train_img_dir, train_label_dir,
             continue
         img_resized = cv2.resize(img_target, (mask_size, mask_size))
 
-        # --- Step 1: Find the most similar training image via SSIM ---
-        max_ssim = -1
+        # --- S_i = max_{A_j in Omega_train} SSIM(A_i, A_j) ---
+        #     A_best = argmax_{A_j in Omega_train} SSIM(A_i, A_j)
+        #     (explicitly enumerate ALL training images, matching Eq. 6)
+        max_ssim = -1.0
         best_train_path = None
         for p_train, img_train in train_imgs_cache.items():
             score, _ = ssim(img_resized, img_train, full=True)
@@ -127,76 +134,79 @@ def _calculate_leakage_for_set(train_img_dir, train_label_dir,
                 max_ssim = score
                 best_train_path = p_train
 
-        max_ssim_values.append(max_ssim)  # [FIX] Record for reporting
+        S_i = max_ssim
+        max_ssim_values.append(S_i)
 
-        # [FIX] Always read target annotations to count total_instances
+        # --- target instances (Omega_ann(i)) ---
         target_label_path = get_yolo_label_path(
             target_label_dir, os.path.basename(p_target))
         target_polys = read_yolo_polygons(target_label_path)
         target_masks = [polygon_to_mask(p, mask_size, mask_size)
                         for p in target_polys]
-
         total_instances += len(target_masks)
 
-        # [FIX] Only check for leakage if SSIM is high enough
-        if max_ssim < ssim_threshold:
+        # --- image-level gate:  S_i >= tau_s ---
+        if S_i < ssim_threshold:
             continue
 
         high_ssim_pairs += 1
+        high_ssim_instances += len(target_masks)
 
-        # --- Step 2: Read training annotations ---
+        # --- training instances of A_best (Omega_ann(best)) ---
         train_label_path = get_yolo_label_path(
             train_label_dir, os.path.basename(best_train_path))
         train_polys = read_yolo_polygons(train_label_path)
         train_masks = [polygon_to_mask(p, mask_size, mask_size)
                        for p in train_polys]
 
-        # --- Step 3: Check mask-level IoU for leakage ---
+        # --- M_i and the indicator I(S_i>=tau_s AND M_i>=tau_i) ---
         for t_mask in target_masks:
-            is_leaked = False
-            for tr_mask in train_masks:
-                miou = calculate_mask_iou(t_mask, tr_mask)
-                if miou >= iou_threshold:
-                    is_leaked = True
-                    break
-            if is_leaked:
+            # M_i = max_{o'} MaskIoU(o, o') over training instances o'
+            M_i = max((calculate_mask_iou(t_mask, tr_mask)
+                       for tr_mask in train_masks), default=0.0)
+            if M_i >= iou_threshold:
                 leaked_instances += 1
+
+    leakage_all = leaked_instances / total_instances if total_instances > 0 else 0.0
+    leakage_high = leaked_instances / high_ssim_instances if high_ssim_instances > 0 else 0.0
 
     stats = {
         'total_images': len(target_img_paths),
         'high_ssim_pairs': high_ssim_pairs,
         'total_instances': total_instances,
         'leaked_instances': leaked_instances,
-        'avg_max_ssim': float(np.mean(max_ssim_values)) if max_ssim_values else 0,
-        'max_ssim_overall': float(np.max(max_ssim_values)) if max_ssim_values else 0,
+        'high_ssim_instances': high_ssim_instances,
+        # primary rate, directly comparable to Eq. (6)
+        'leakage_rate_all': leakage_all,
+        # auxiliary rate (denominator = instances passing the SSIM gate)
+        'leakage_rate_high_ssim': leakage_high,
+        'avg_max_ssim': float(np.mean(max_ssim_values)) if max_ssim_values else 0.0,
+        'max_ssim_overall': float(np.max(max_ssim_values)) if max_ssim_values else 0.0,
     }
-
-    if total_instances == 0:
-        return 0.0, stats
-    return leaked_instances / total_instances, stats
+    return leakage_all, stats
 
 
 def calculate_annotation_leakage(train_img_dir, train_label_dir,
                                   test_img_dir, test_label_dir,
                                   val_img_dir=None, val_label_dir=None,
-                                  ssim_threshold=0.8,
-                                  iou_threshold=0.75):
+                                  ssim_threshold=TAU_S,
+                                  iou_threshold=TAU_I):
     """
-    Calculate annotation leakage rates for test set (and optionally val set)
-    against the training set.
+    Public API: annotation leakage rates for test (and optionally val)
+    against the training set, following Eq. (6).
     """
-    # --- Pre-load and cache training images (resized to 256x256) ---
+    # --- cache training images resized to 256x256 ---
     train_img_paths = get_image_paths(train_img_dir)
     train_imgs_cache = {}
     print(f"\nLoading {len(train_img_paths)} training images...")
     for p in tqdm(train_img_paths, desc="Loading Train Set"):
         img = cv2.imread(p, cv2.IMREAD_GRAYSCALE)
         if img is not None:
-            train_imgs_cache[p] = cv2.resize(img, (256, 256))
+            train_imgs_cache[p] = cv2.resize(img, (MASK_SIZE, MASK_SIZE))
 
-    # --- Calculate Test Set Leakage ---
+    # --- test set ---
     print(f"\nCalculating Test Set Leakage "
-          f"(SSIM >= {ssim_threshold}, Mask-IoU >= {iou_threshold})...")
+          f"(tau_s(SSIM) >= {ssim_threshold}, tau_i(MaskIoU) >= {iou_threshold})...")
     test_leakage, test_stats = _calculate_leakage_for_set(
         train_img_dir, train_label_dir,
         test_img_dir, test_label_dir,
@@ -204,13 +214,13 @@ def calculate_annotation_leakage(train_img_dir, train_label_dir,
         ssim_threshold, iou_threshold
     )
 
-    # --- Calculate Validation Set Leakage (optional) ---
+    # --- validation set (optional, only if directories exist) ---
     val_leakage = None
     val_stats = None
-    if val_img_dir and val_label_dir and os.path.isdir(val_img_dir) and os.path.isdir(val_label_dir):
-
+    if val_img_dir and val_label_dir and \
+       os.path.isdir(val_img_dir) and os.path.isdir(val_label_dir):
         print(f"\nCalculating Validation Set Leakage "
-              f"(SSIM >= {ssim_threshold}, Mask-IoU >= {iou_threshold})...")
+              f"(tau_s(SSIM) >= {ssim_threshold}, tau_i(MaskIoU) >= {iou_threshold})...")
         val_leakage, val_stats = _calculate_leakage_for_set(
             train_img_dir, train_label_dir,
             val_img_dir, val_label_dir,
@@ -228,12 +238,10 @@ def plot_leakage_results(test_leakage, val_leakage=None,
                          test_stats=None, val_stats=None,
                          save_path=None):
     """Generate annotation leakage visualization (English labels, high quality)"""
-
     has_val = val_leakage is not None
     labels = ['Test Set', 'Validation Set'] if has_val else ['Test Set']
     leakages = [test_leakage, val_leakage] if has_val else [test_leakage]
 
-    # Collect statistics for annotation
     if test_stats and val_stats:
         stats_list = [test_stats, val_stats]
     elif test_stats:
@@ -245,13 +253,12 @@ def plot_leakage_results(test_leakage, val_leakage=None,
 
     # ==================== (a) Pie Chart ====================
     ax1 = axes[0]
-    if test_stats and test_stats['total_instances'] > 0:  # [FIX] Guard against 0
+    if test_stats and test_stats['total_instances'] > 0:
         leaked = test_stats['leaked_instances']
         non_leaked = test_stats['total_instances'] - leaked
         sizes = [leaked, non_leaked]
         pie_labels = [f'Leaked\n({leaked})', f'Non-Leaked\n({non_leaked})']
         colors_pie = ['#E74C3C', '#27AE60']
-
         wedges, texts, autotexts = ax1.pie(
             sizes, labels=pie_labels, autopct='%1.1f%%',
             startangle=90, colors=colors_pie,
@@ -267,7 +274,6 @@ def plot_leakage_results(test_leakage, val_leakage=None,
                       fontsize=13, pad=15, weight='bold')
         ax1.axis('equal')
     else:
-        # [FIX] Handle the case where total_instances is 0
         ax1.text(0.5, 0.5, 'No instances found\nin test set',
                  ha='center', va='center', fontsize=14, weight='bold',
                  transform=ax1.transAxes)
@@ -281,23 +287,17 @@ def plot_leakage_results(test_leakage, val_leakage=None,
     bars = ax2.bar(labels, [l * 100 for l in leakages],
                    color=bar_colors, edgecolor='black',
                    linewidth=1.2, width=0.5)
-
     ax2.set_facecolor('#f8f9fa')
-    ax2.grid(color='white', linestyle='-', linewidth=1.2,
-             axis='y', zorder=0)
+    ax2.grid(color='white', linestyle='-', linewidth=1.2, axis='y', zorder=0)
     ax2.set_title('(b) Annotation Leakage Rate Comparison',
                   fontsize=13, pad=15, weight='bold')
     ax2.set_ylabel('Leakage Rate (%)', fontsize=12, weight='bold')
-
-    # [FIX] Handle the case where all leakages are 0
     max_val = max([l * 100 for l in leakages]) if leakages else 0
-    ax2.set_ylim(0, max(max_val * 1.4, 1) + 1)  # Ensure non-zero y-limit
+    ax2.set_ylim(0, max(max_val * 1.4, 1) + 1)
     ax2.spines['top'].set_visible(False)
     ax2.spines['right'].set_visible(False)
     ax2.spines['left'].set_color('#cccccc')
     ax2.spines['bottom'].set_color('#cccccc')
-
-    # Add data labels with instance counts
     for i, bar in enumerate(bars):
         height = bar.get_height()
         label_text = f'{height:.2f}%'
@@ -307,12 +307,11 @@ def plot_leakage_results(test_leakage, val_leakage=None,
         ax2.text(bar.get_x() + bar.get_width() / 2., height + 0.3,
                  label_text, ha='center', va='bottom',
                  fontsize=11, weight='bold')
-
     plt.tight_layout()
     if save_path:
         plt.savefig(save_path, dpi=600, bbox_inches='tight', facecolor='white')
         print(f"Result saved to: {save_path}")
-    # plt.show()
+    # plt.show()  # headless-safe; re-enable for local interactive use
 
 
 # ============================================================
@@ -320,70 +319,68 @@ def plot_leakage_results(test_leakage, val_leakage=None,
 # ============================================================
 if __name__ == "__main__":
     # ====== Modify these paths to your actual dataset locations ======
-    # Image directories
-    train_img_dir = "images/train"
-    test_img_dir  = "images/test"
-    val_img_dir   = "images/val"
-
-    # YOLO TXT label directories
+    train_img_dir   = "images/train"
+    test_img_dir    = "images/test"
+    val_img_dir     = "images/val"
     train_label_dir = "labels/train"
     test_label_dir  = "labels/test"
     val_label_dir   = "labels/val"
+
     # ================================================================
 
-    # Thresholds
-    SSIM_THRESHOLD = 0.8   # Image-level similarity threshold
-    IOU_THRESHOLD  = 0.75   # Instance-level mask IoU threshold
-
-    print("=" * 60)
+    print("=" * 64)
     print("  Annotation Leakage Detection for Instance Segmentation")
-    print("  (YOLO Polygon TXT Format)")
-    print("=" * 60)
-    print(f"  SSIM Threshold: {SSIM_THRESHOLD}")
-    print(f"  Mask IoU Threshold: {IOU_THRESHOLD}")
+    print("  (YOLO Polygon TXT Format)  --  Eq. (6)")
+    print("=" * 64)
+    print(f"  tau_s (SSIM gate):     {TAU_S}")
+    print(f"  tau_i (Mask-IoU gate): {TAU_I}")
+    print(f"  mask raster size:      {MASK_SIZE}x{MASK_SIZE}")
     print(f"  Train images: {train_img_dir}")
     print(f"  Test images:  {test_img_dir}")
-    if val_img_dir:
+    if val_img_dir and os.path.isdir(val_img_dir):
         print(f"  Val images:   {val_img_dir}")
-    print("=" * 60)
+    print("=" * 64)
 
     test_leakage, val_leakage, test_stats, val_stats = \
         calculate_annotation_leakage(
             train_img_dir, train_label_dir,
             test_img_dir, test_label_dir,
             val_img_dir, val_label_dir,
-            ssim_threshold=SSIM_THRESHOLD,
-            iou_threshold=IOU_THRESHOLD
+            ssim_threshold=TAU_S,
+            iou_threshold=TAU_I
         )
 
-    # Print Results
-    print("\n" + "=" * 60)
+    print("\n" + "=" * 64)
     print("  Annotation Leakage Rate Statistics")
-    print("=" * 60)
+    print("=" * 64)
     print(f"  Test Set:")
-    print(f"    Total images:        {test_stats['total_images']}")
-    print(f"    High-SSIM pairs:     {test_stats['high_ssim_pairs']}")
-    print(f"    Total instances:     {test_stats['total_instances']}")
-    print(f"    Leaked instances:    {test_stats['leaked_instances']}")
-    print(f"    Leakage rate:        {test_leakage:.4f} ({test_leakage*100:.2f}%)")
-    print(f"    Avg max SSIM:        {test_stats['avg_max_ssim']:.4f}")
-    print(f"    Overall max SSIM:    {test_stats['max_ssim_overall']:.4f}")
+    print(f"    Total images (|target set|):  {test_stats['total_images']}")
+    print(f"    High-SSIM pairs (S_i>=tau_s): {test_stats['high_ssim_pairs']}")
+    print(f"    Total instances (|Omega|):    {test_stats['total_instances']}")
+    print(f"    High-SSIM instances:          {test_stats['high_ssim_instances']}")
+    print(f"    Leaked instances:             {test_stats['leaked_instances']}")
+    print(f"    Leakage rate (all, Eq.6):     {test_stats['leakage_rate_all']:.4f} "
+          f"({test_stats['leakage_rate_all']*100:.2f}%)")
+    print(f"    Leakage rate (high-SSIM):     {test_stats['leakage_rate_high_ssim']:.4f} "
+          f"({test_stats['leakage_rate_high_ssim']*100:.2f}%)")
+    print(f"    Avg max SSIM:                 {test_stats['avg_max_ssim']:.4f}")
+    print(f"    Overall max SSIM:             {test_stats['max_ssim_overall']:.4f}")
 
     if val_leakage is not None:
         print(f"\n  Validation Set:")
-        print(f"    Total images:        {val_stats['total_images']}")
-        print(f"    High-SSIM pairs:     {val_stats['high_ssim_pairs']}")
-        print(f"    Total instances:     {val_stats['total_instances']}")
-        print(f"    Leaked instances:    {val_stats['leaked_instances']}")
-        print(f"    Leakage rate:        {val_leakage:.4f} ({val_leakage*100:.2f}%)")
-        print(f"    Avg max SSIM:        {val_stats['avg_max_ssim']:.4f}")
-        print(f"    Overall max SSIM:    {val_stats['max_ssim_overall']:.4f}")
+        print(f"    Total images:                 {val_stats['total_images']}")
+        print(f"    High-SSIM pairs (S_i>=tau_s): {val_stats['high_ssim_pairs']}")
+        print(f"    Total instances (|Omega|):    {val_stats['total_instances']}")
+        print(f"    High-SSIM instances:          {val_stats['high_ssim_instances']}")
+        print(f"    Leaked instances:             {val_stats['leaked_instances']}")
+        print(f"    Leakage rate (all, Eq.6):     {val_stats['leakage_rate_all']:.4f} "
+          f"({val_stats['leakage_rate_all']*100:.2f}%)")
+        print(f"    Leakage rate (high-SSIM):     {val_stats['leakage_rate_high_ssim']:.4f} "
+          f"({val_stats['leakage_rate_high_ssim']*100:.2f}%)")
+        print(f"    Avg max SSIM:                 {val_stats['avg_max_ssim']:.4f}")
+        print(f"    Overall max SSIM:             {val_stats['max_ssim_overall']:.4f}")
+    print("=" * 64)
 
-    print("=" * 60)
-
-    # Generate visualization
-    plot_leakage_results(
-        test_leakage, val_leakage,
-        test_stats, val_stats,
-        save_path="annotation_leakage_plot.png"
-    )
+    plot_leakage_results(test_leakage, val_leakage,
+                         test_stats, val_stats,
+                         save_path="annotation_leakage_plot.png")
