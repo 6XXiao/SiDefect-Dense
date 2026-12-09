@@ -26,7 +26,7 @@ python bootstrap_ci_yolo.py --stats data/subset/bootstrap_stats_subset.npy
 python leakage_audit_ssim_maskiou.py
 
 
-Reproduction notes
+## Reproduction notes
 Commands 1–4 run entirely on the 14-image subset. For the leakage audit (command 5), the subset images serve as the test side: a demonstration needs only the training partition, while the paper’s leakage statistics (test + validation splits vs. training) need the complete dataset. All subset runs verify the workflows only; the paper’s values were computed on the complete dataset (Table 10 additionally requires the trained model), so subset outputs are not expected to match them.
 
 ## Image format
